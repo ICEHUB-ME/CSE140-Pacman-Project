@@ -1,15 +1,18 @@
+import collections
+import functools
 import typing
-from collections import deque
 
+import pacai.agents.mdp
 import pacai.capture.gamestate
 import pacai.core.action
 import pacai.core.agent
+import pacai.core.agentaction
 import pacai.core.agentinfo
 import pacai.core.board
 import pacai.core.gamestate
 import pacai.core.features
+import pacai.core.mdp
 import pacai.pacman.board
-import pacai.student.learning
 
 
 # Belief tracking: cap state growth while retaining useful uncertainty, decay
@@ -93,7 +96,7 @@ def create_team() -> list[pacai.core.agentinfo.AgentInfo]:
             training = True,
             learning_rate = 0.2,
             discount_rate = 0.9,
-            exploration_rate = 0.2),
+            exploration_rate = 0.0),
         pacai.core.agentinfo.AgentInfo(
             name = f"{__name__}.OffensiveCaptureAgent",
             role = "offense",
@@ -101,11 +104,158 @@ def create_team() -> list[pacai.core.agentinfo.AgentInfo]:
             training = True,
             learning_rate = 0.2,
             discount_rate = 0.9,
-            exploration_rate = 0.2),
+            exploration_rate = 0.0),
     ]
 
 
-class _CaptureAgent(pacai.student.learning.ApproximateQLearningAgent):
+class _ApproximateQLearningAgent(pacai.agents.mdp.MDPAgent):
+    """
+    Approximate Q-learning (Q-value = weights * features).
+    Copied from our ApproximateQLearningAgent/QLearningAgent in learning.py,
+    since only capture.py gets submitted.
+    """
+
+    def __init__(self,
+            feature_extractor_func: pacai.core.features.FeatureExtractor = pacai.core.features.score_feature_extractor,
+            training_info: dict[str, typing.Any] | None = None,
+            **kwargs: typing.Any) -> None:
+        # The weights have to exist before any training info is unpacked into them.
+        self.weights: pacai.core.features.WeightDict = pacai.core.features.WeightDict()
+        self.feature_extractor_func: pacai.core.features.FeatureExtractor = feature_extractor_func
+
+        super().__init__(**kwargs)
+
+        # The last seen state. The score difference from it is the reward.
+        self.last_state: pacai.core.gamestate.GameState | None = None
+
+        if (training_info is not None):
+            self.unpack_training_info(training_info)
+
+    def pack_training_info(self) -> dict[str, typing.Any]:
+        """ Get the training info to pass on to the next epoch's agent. """
+
+        return {
+            'weights': self.weights,
+        }
+
+    def unpack_training_info(self, data: dict[str, typing.Any]) -> None:
+        """ Load training info created by pack_training_info(). """
+
+        # The game runner wraps packed data in a 'training_info' field between epochs.
+        data = data.get('training_info', data)
+        self.weights = pacai.core.features.WeightDict(data.get('weights', {}))
+
+    def game_start(self, initial_state: pacai.core.gamestate.GameState) -> None:
+        self.last_state = initial_state
+
+    def game_complete_full(self,
+            final_state: pacai.core.gamestate.GameState,
+            ) -> pacai.core.agentaction.AgentAction:
+        self.update(final_state)
+
+        # Store the training information for the next epoch's agent.
+        agent_action = super().game_complete_full(final_state)
+        agent_action.training_info['training_info'] = self.pack_training_info()
+        return agent_action
+
+    def update(self, new_state: pacai.core.gamestate.GameState) -> None:
+        """ Learn from the difference between the last seen state and the new state. """
+
+        last_action = new_state.get_last_agent_action(self.agent_index)
+        if (last_action is None):
+            # Establish this agent's first decision state, even when another agent had the first move of the game.
+            self.last_state = new_state.copy()
+            return
+
+        old_state = self.last_state
+        self.last_state = new_state.copy()
+
+        if ((old_state is None) or (not self.training)):
+            return
+
+        # Completion callbacks can run after the game clears the active-agent index,
+        # so always query this agent's index explicitly.
+        old_position = old_state.get_agent_position(self.agent_index)
+        if (old_position is None):
+            # The agent was not on the board last turn.
+            return
+
+        new_position = new_state.get_agent_position(self.agent_index)
+        score_delta = new_state.score - old_state.score
+        self.update_qvalue(score_delta, last_action, old_state, new_state, old_position, new_position)
+
+    def get_action(self, state: pacai.core.gamestate.GameState) -> pacai.core.action.Action:
+        # Always learn from the environment first.
+        self.update(state)
+
+        position = state.get_agent_position()
+        if (position is None):
+            return pacai.core.action.STOP
+
+        mdp_state = self.mdp_state_class(position = position, game_state = state)
+        training_exploration_rate = self.exploration_rate / (1.0 + (0.01 * self.training_epoch))
+        if (self.training and (self.rng.random() < training_exploration_rate)):
+            legal_actions = state.get_legal_actions(position)
+            if (len(legal_actions) > 0):
+                return self.rng.choice(legal_actions)
+
+        return self.get_policy_action(mdp_state, state)
+
+    def get_mdp_state_value(self, mdp_state: pacai.core.mdp.MDPStatePosition, game_state: pacai.core.gamestate.GameState) -> float:
+        if (game_state.game_over or mdp_state.is_terminal()):
+            return 0.0
+
+        legal_actions = game_state.get_legal_actions(mdp_state.position)
+        if (len(legal_actions) == 0):
+            return 0.0
+
+        return max(self.get_qvalue(mdp_state, game_state, action) for action in legal_actions)
+
+    def get_policy_action(self, mdp_state: pacai.core.mdp.MDPStatePosition, game_state: pacai.core.gamestate.GameState) -> pacai.core.action.Action:
+        legal_actions = game_state.get_legal_actions(mdp_state.position)
+        if (len(legal_actions) == 0):
+            return pacai.core.action.STOP
+
+        qvalues = [(self.get_qvalue(mdp_state, game_state, action), action) for action in legal_actions]
+        best_value = max(qvalue for (qvalue, _) in qvalues)
+        best_actions = [action for (qvalue, action) in qvalues if qvalue == best_value]
+        return self.rng.choice(best_actions)
+
+    def get_qvalue(self,
+            mdp_state: pacai.core.mdp.MDPStatePosition,
+            game_state: pacai.core.gamestate.GameState,
+            action: pacai.core.action.Action,
+            ) -> float:
+        """ The Q-value is the dot product of the weights and the features. """
+
+        features = self.feature_extractor_func(game_state, action, agent = self)
+        return sum(self.weights.get(feature, 0.0) * value for (feature, value) in features.items())
+
+    def update_qvalue(self,
+            reward: float,
+            action: pacai.core.action.Action,
+            old_game_state: pacai.core.gamestate.GameState, new_game_state: pacai.core.gamestate.GameState,
+            old_position: pacai.core.board.Position | None, new_position: pacai.core.board.Position | None,
+            ) -> None:
+        """ Move each feature's weight toward the observed reward plus the discounted next-state value. """
+
+        if (old_position is None):
+            return
+
+        old_features = self.feature_extractor_func(old_game_state, action, agent = self)
+        old_qvalue = sum(self.weights.get(feature, 0.0) * value for (feature, value) in old_features.items())
+
+        next_value = 0.0
+        if ((new_position is not None) and (not new_game_state.game_over)):
+            new_mdp_state = self.mdp_state_class(position = new_position, game_state = new_game_state)
+            next_value = self.get_mdp_state_value(new_mdp_state, new_game_state)
+
+        difference = reward + self.discount_rate * next_value - old_qvalue
+        for (feature, value) in old_features.items():
+            self.weights[feature] = self.weights.get(feature, 0.0) + self.learning_rate * difference * value
+
+
+class _CaptureAgent(_ApproximateQLearningAgent):
     """Shared maze-distance helpers and approximate Q-learning support."""
 
     def __init__(self, **kwargs: typing.Any) -> None:
@@ -146,7 +296,7 @@ class _CaptureAgent(pacai.student.learning.ApproximateQLearningAgent):
         # distances with predictable startup cost on the larger contest boards.
         for start in positions:
             distances = {start: 0}
-            frontier = deque([start])
+            frontier = collections.deque([start])
             while (frontier):
                 current = frontier.popleft()
                 next_distance = distances[current] + 1
@@ -252,9 +402,10 @@ class _CaptureAgent(pacai.student.learning.ApproximateQLearningAgent):
             if (not target_food):
                 continue
 
+            # partial() binds this invader's position now, so the key doesn't depend on the loop variable.
             nearest_food = sorted(
                 target_food,
-                key = lambda food: self._distance(invader_position, food))[:3]
+                key = functools.partial(self._distance, invader_position))[:3]
             for food in nearest_food:
                 invader_food_distance = self._distance(invader_position, food)
                 for intercept in home_positions:
@@ -572,11 +723,7 @@ class _CaptureAgent(pacai.student.learning.ApproximateQLearningAgent):
                 if state.is_ghost(index)
             }
         elif state.is_scared(self.agent_index):
-            threats = {
-                index: opponent_position
-                for index, opponent_position in state.get_invader_positions(
-                    agent_index = self.agent_index).items()
-            }
+            threats = dict(state.get_invader_positions(agent_index = self.agent_index))
         else:
             threats = {}
 
