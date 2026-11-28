@@ -1,4 +1,4 @@
-""" Checks to run before submitting the capture agent (doesn't change any files). Run: python3 tools/presubmit.py """
+"""Checks to run before submitting (only reads files). Run: python3 tools/presubmit.py"""
 
 import ast
 import os
@@ -11,24 +11,24 @@ CAPTURE_PATH = os.path.join(PACAI_DIR, 'pacai', 'student', 'capture.py')
 TEAM_NAME_PATH = os.path.join(PACAI_DIR, 'pacai', 'student', 'capture-team.txt')
 
 def check_from_imports(tree: ast.Module) -> list[str]:
-    """ The course style only allows full-module imports. """
+    """The course style only allows full-module imports."""
 
     return [f"line {node.lineno}: from {node.module} import ..." for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
 
 def check_student_imports(tree: ast.Module) -> list[str]:
-    """ Only capture.py gets submitted, so it can't import other pacai.student modules. """
+    """Only capture.py gets submitted, so it can't import other pacai.student modules."""
 
     return [f"line {node.lineno}: import {alias.name}" for node in ast.walk(tree) if isinstance(node, ast.Import)
             for alias in node.names if (alias.name.startswith('pacai.student.') and (alias.name != 'pacai.student.capture'))]
 
 def check_prints(tree: ast.Module) -> list[str]:
-    """ Agent output gets published in the tournament, so there shouldn't be any print() calls. """
+    """Agent output gets published in the tournament, so no print() calls."""
 
     return [f"line {node.lineno}: print()" for node in ast.walk(tree)
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and (node.func.id == 'print'))]
 
 def check_create_team(tree: ast.Module) -> list[str]:
-    """ Submitted agents shouldn't explore (training = True is fine, the agents keep learning on purpose). """
+    """exploration_rate has to be 0 (training = True is on purpose, the agents keep learning)."""
 
     functions = [node for node in tree.body if (isinstance(node, ast.FunctionDef) and (node.name == 'create_team'))]
     if (len(functions) == 0):
@@ -45,7 +45,7 @@ def check_create_team(tree: ast.Module) -> list[str]:
     return problems
 
 def check_team_name() -> list[str]:
-    """ capture-team.txt should hold exactly one alphanumeric word. """
+    """capture-team.txt should be exactly one alphanumeric word."""
 
     with open(TEAM_NAME_PATH, 'r', encoding = 'utf-8') as file:
         words = file.read().split()
@@ -56,7 +56,7 @@ def check_team_name() -> list[str]:
     return []
 
 def check_pylint() -> list[str]:
-    """ Run pylint with the course config (from inside pacai/ so the package imports resolve). """
+    """Run pylint with the course config (from inside pacai/ so the imports work)."""
 
     command = [sys.executable, '-m', 'pylint', '--rcfile', '.pylintrc', os.path.join('pacai', 'student', 'capture.py')]
     process = subprocess.run(command, cwd = PACAI_DIR, capture_output = True, text = True, check = False)
@@ -67,7 +67,7 @@ def check_pylint() -> list[str]:
     return [line for line in (process.stdout + process.stderr).splitlines() if (line.strip() != '')]
 
 def main() -> int:
-    """ Run every check and return 1 if any of them failed. """
+    """Run every check. Returns 1 if any failed."""
 
     with open(CAPTURE_PATH, 'r', encoding = 'utf-8') as file:
         tree = ast.parse(file.read(), filename = CAPTURE_PATH)

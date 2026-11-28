@@ -41,7 +41,7 @@ PRESETS: dict[str, dict[str, typing.Any]] = {
 }
 
 def game_args(color: str, opponent: str, board: str, seed: int) -> list[str]:
-    """ Get the pacai.capture arguments for one game. """
+    """The pacai.capture arguments for one game."""
 
     red, blue = OUR_TEAM, opponent
     if (color == 'blue'):
@@ -50,7 +50,7 @@ def game_args(color: str, opponent: str, board: str, seed: int) -> list[str]:
     return ['--red-team', red, '--blue-team', blue, '--board', board, '--seed', str(seed), '--num-games', '1'] + LIMIT_ARGS
 
 def play_game(python: str, args: list[str], save_path: str) -> float | None:
-    """ Play one game and return the final score (negative means red won), or None if the game failed to run. """
+    """Play one game. Returns the final score (negative = red won), or None if the game didn't run."""
 
     command = [python, '-m', 'pacai.capture'] + args + ['--ui', 'null', '--quiet', '--save-path', save_path]
     process = subprocess.run(command, cwd = PACAI_DIR, capture_output = True, text = True, check = False)
@@ -63,7 +63,7 @@ def play_game(python: str, args: list[str], save_path: str) -> float | None:
         return json.load(file)['score']
 
 def get_result(color: str, score: float | None) -> str:
-    """ Turn a raw score into W/L/T from our side. Red scores are negative, so flip them. """
+    """W/L/T from our side. Red scores are negative, so flip them for red."""
 
     if (score is None):
         return 'error'
@@ -79,13 +79,15 @@ def get_result(color: str, score: float | None) -> str:
     return 'T'
 
 def main() -> int:
-    """ Play every game in the preset, print a summary, and return the exit code. """
+    """Play every game in the preset, print a summary, and return the exit code."""
 
     parser = argparse.ArgumentParser(description = 'Play our capture team against other teams as red and blue.')
     parser.add_argument('--preset', choices = sorted(PRESETS.keys()), default = 'tournament',
             help = 'Which set of games to play (default: %(default)s).')
     parser.add_argument('--python', default = sys.executable,
             help = 'Python with the pacai requirements installed (default: the one running this script).')
+    parser.add_argument('--games', type = int, default = None, metavar = 'N',
+            help = "Play seeds 0..N-1 on each board (default: the preset's normal count).")
     options = parser.parse_args()
 
     preset = PRESETS[options.preset]
@@ -95,6 +97,9 @@ def main() -> int:
         for opponent in preset['opponents']:
             for color in ['red', 'blue']:
                 for (board, count) in preset['boards']:
+                    if (options.games is not None):
+                        count = options.games
+
                     for seed in range(count):
                         args = game_args(color, opponent, board, seed)
                         score = play_game(options.python, args, os.path.join(temp_dir, f"game_{len(games)}.json"))
