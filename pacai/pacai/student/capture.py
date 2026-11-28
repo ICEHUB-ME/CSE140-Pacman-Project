@@ -1113,6 +1113,7 @@ class OffensiveCaptureAgent(_CaptureAgent):
                     agent_index = self.agent_index).items()
             if state.is_ghost(opponent_index)
         }
+        
         def target_cost(food: pacai.core.board.Position) -> float:
             cost = self._distance(position, food)
             if ((self._row_region in {0, 1}) and (self._team_row_region(food) != self._row_region)):
